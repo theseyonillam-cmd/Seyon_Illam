@@ -207,13 +207,14 @@
       <label class="lbl mt-4" for="mName">Name <span class="font-normal text-sub">(optional)</span></label>
       <input id="mName" class="field" type="text" autocomplete="off" autocapitalize="words" enterkeyhint="done">
       <button id="mSave" class="btn btn-main mt-5 w-full" type="submit">Save Missed Call</button>
-      <p class="mt-3 text-center text-sm text-sub">Goes into Today's follow-ups as Missed - Retry.</p>
+      <p class="mt-3 text-center text-sm text-sub">Goes into Today's follow-ups, to call back in 30 minutes.</p>
     </form>
     <div id="missedDone" class="sheet-body" hidden>
       <div class="flex items-center gap-3 rounded-xl bg-green-50 px-4 py-3 text-green-900">
         <svg class="ico"><use href="#i-check"/></svg><p id="mDoneText" class="font-semibold"></p>
       </div>
       <a id="mWa" class="btn btn-wa mt-4 w-full" target="_blank" rel="noopener"><svg class="ico"><use href="#i-chat"/></svg>Send WhatsApp message</a>
+      <a id="mRemind" class="btn btn-soft mt-3 w-full" target="_blank" rel="noopener">🔔 Set Reminder</a>
       <button class="btn btn-line mt-3 w-full" data-close>Done</button>
     </div>
   </div>
@@ -263,9 +264,13 @@
         <div>
           <label class="lbl" for="fDate">Next Follow-up Date <span id="dateOpt" class="font-normal text-sub" hidden>(not needed for Dropped)</span></label>
           <div id="quickDates" class="mb-2 flex flex-wrap gap-2"></div>
-          <input id="fDate" class="field" type="date">
+          <div class="grid grid-cols-[1.15fr_1fr] gap-3">
+            <div class="min-w-0"><span class="mb-1 block text-sm text-sub" aria-hidden="true">Date</span><input id="fDate" class="field min-w-0" style="padding-inline:.7rem" type="date"></div>
+            <div class="min-w-0"><label class="mb-1 block text-sm text-sub" for="fTime">Time (optional)</label><input id="fTime" class="field min-w-0" style="padding-inline:.7rem" type="time"></div>
+          </div>
           <p id="fDateErr" class="err" hidden></p>
           <p id="fDateHint" class="mt-1.5 text-sm text-sub"></p>
+          <div id="quickTimes" class="mt-2 flex flex-wrap gap-2" role="group" aria-label="Quick follow-up times"></div>
         </div>
         <div>
           <div class="mb-1.5 flex items-center justify-between gap-2">
@@ -335,6 +340,7 @@
   </div>
 </div>
 
+<div id="savedToast" class="pointer-events-none fixed inset-x-0 z-50 flex justify-center px-3" style="bottom:calc(5.25rem + env(safe-area-inset-bottom))" role="status" aria-live="polite"></div>
 <div id="toasts" class="pointer-events-none fixed inset-x-0 top-0 z-50 flex flex-col items-center gap-2 px-4" style="padding-top:calc(.75rem + env(safe-area-inset-top))" role="status" aria-live="polite"></div>
 
 <script>
@@ -397,6 +403,37 @@ function fmtDate(ymd) {
   return new Date(toUtc(ymd)).toLocaleDateString("en-IN", o);
 }
 
+/* Follow-up time is "HH:mm" (IST). It lives inside the Notes column as a [TIME:HH:mm] tag, so the sheet needs no new column. */
+function normTime(v) {
+  const m = String(v ?? "").trim().match(/^(\d{1,2}):(\d{2})(?::\d{2})?$/);
+  return m && +m[1] < 24 && +m[2] < 60 ? m[1].padStart(2, "0") + ":" + m[2] : "";
+}
+function splitTime(notes) {
+  let followUpTime = "";
+  const clean = String(notes ?? "").replace(/\s*\[TIME:\s*([\d:]+)\s*\]/gi, (_, t) => { followUpTime = normTime(t) || followUpTime; return ""; }).trim();
+  return { notes: clean, followUpTime };
+}
+// What is sent to the Apps Script: the same keys as before, with the time tucked into notes
+function toSheet({ followUpTime, ...lead }) {
+  const { notes } = splitTime(lead.notes);
+  return { ...lead, notes: followUpTime ? `${notes}${notes ? "\n" : ""}[TIME:${followUpTime}]` : notes };
+}
+const fmtTime = t => { const [h, m] = t.split(":"); return `${h % 12 || 12}:${m} ${h < 12 ? "AM" : "PM"}`; };
+const istMoment = ms => { const s = new Date(ms + IST).toISOString(); return { day: s.slice(0, 10), time: s.slice(11, 16) }; };
+
+/* Google Calendar link. No "Z" on the times, so ctz keeps them in IST. */
+function calendarLink(l) {
+  const start = Date.parse(`${l.followUpDate}T${l.followUpTime || "10:00"}:00Z`);
+  const stamp = ms => new Date(ms).toISOString().slice(0, 19).replace(/[-:]/g, "");
+  const phone = phoneShow(l.phone);
+  // Very long notes would break the link, so only the latest part is sent
+  let notes = Array.from(l.notes || ""), cut = false;
+  while (encodeURIComponent(notes.join("")).length > 4000) { notes = notes.slice(Math.ceil(notes.length / 8)); cut = true; }
+  const details = [phone && "Phone: " + phone, l.property && "Property: " + l.property, l.budget && "Budget: " + l.budget, l.status && "Status: " + l.status, notes.length && "Notes: " + (cut ? "…" : "") + notes.join("")].filter(Boolean).join("\n");
+  return `https://calendar.google.com/calendar/render?action=TEMPLATE&text=${encodeURIComponent(`Follow-up: ${l.name || phone} (${l.status})`)}&dates=${stamp(start)}/${stamp(start + 15 * 60000)}&ctz=Asia/Kolkata&details=${encodeURIComponent(details)}`;
+}
+const canRemind = l => !!l.followUpDate && l.status !== DROPPED;
+
 /* Phone: Indian numbers become 10 digits; other countries keep their code */
 function phoneDigits(v) {
   let d = String(v ?? "").replace(/\D/g, "").replace(/^00/, "");
@@ -434,7 +471,7 @@ function normLead(raw) {
     property: pick("property"), budget: pick("budget"),
     status: matchStatus(m.status) || pick("status"),
     followUpDate: normDate(pick("followupdate", "nextfollowupdate", "followup")),
-    notes: pick("notes"), staff: pick("staff", "staffname")
+    ...splitTime(pick("notes")), staff: pick("staff", "staffname")
   };
 }
 const isRealLead = l => l.name || l.phone || l.property || l.notes;
@@ -522,9 +559,9 @@ function setBanner(msg) { $("banner").textContent = msg; $("banner").hidden = !m
 async function addLead(lead) {
   const before = new Set(leads.filter(l => phoneDigits(l.phone) === phoneDigits(lead.phone)).map(l => l.key));
   try {
-    const res = await apiPost({ action: "add", lead });
+    const sent = toSheet(lead), res = await apiPost({ action: "add", lead: sent });
     const id = res.id ?? res.lead?.id ?? null;
-    leads.push(normLead({ ...lead, id }));
+    leads.push(normLead({ ...sent, id }));
     saveCache(); render(); refresh();
   } catch (e) {
     if (e.kind !== "network") throw e;
@@ -547,6 +584,15 @@ function toast(msg, bad) {
   $("toasts").append(t);
   setTimeout(() => t.remove(), bad ? 6000 : 2600);
 }
+/* After a save: whoever wants a reminder taps it, everyone else ignores it */
+let savedTimer;
+function hideSaved() { clearTimeout(savedTimer); $("savedToast").innerHTML = ""; }
+function savedToast(l) {
+  hideSaved();
+  $("savedToast").innerHTML = `<div class="pointer-events-auto flex w-full max-w-md items-center justify-between gap-3 rounded-xl bg-ink py-2 pr-2 pl-4 text-[15px] font-semibold text-white shadow-lg"><span>Lead saved!</span><a class="flex min-h-11 items-center rounded-lg bg-white px-3.5 text-ink whitespace-nowrap" target="_blank" rel="noopener" href="${esc(calendarLink(l))}">🔔 Set Reminder</a></div>`;
+  $("savedToast").querySelector("a").onclick = () => setTimeout(hideSaved, 300);
+  savedTimer = setTimeout(hideSaved, 6000);
+}
 function busy(btn, on, label) {
   if (on) { btn.dataset.html = btn.innerHTML; btn.disabled = true; btn.innerHTML = `<span class="spin"></span>${esc(label)}`; }
   else if (btn.dataset.html) { btn.innerHTML = btn.dataset.html; btn.disabled = false; delete btn.dataset.html; }
@@ -565,6 +611,7 @@ function layer() {
 function openSheet(id, opts = {}) {
   const el = $(id);
   if (stack.some(s => s.el === el)) return;
+  hideSaved();
   stack.push({ el, focus: document.activeElement, ...opts });
   el.hidden = false;
   layer(); pushSentinel();
@@ -644,7 +691,7 @@ function lockApp(msg = "") {
   pin = ""; store.set("pin", ""); store.set("cache", ""); store.set("draft", "");
   leads = []; lastSync = 0; loadedOnce = false; typed = "";
   tab = "overdue"; filter = query = ""; $("search").value = "";
-  closeAll(); setBanner(""); render();
+  closeAll(); hideSaved(); setBanner(""); render();
   $("app").hidden = true; $("lock").hidden = false;
   drawPin(); $("pinMsg").textContent = msg;
 }
@@ -657,7 +704,7 @@ function groups() {
   const rank = l => statusOf(l.status)?.rank ?? 6;
   return {
     overdue: live.filter(l => l.followUpDate < t).sort((a, b) => a.followUpDate.localeCompare(b.followUpDate) || rank(a) - rank(b)),
-    today: live.filter(l => l.followUpDate === t).sort((a, b) => rank(a) - rank(b)),
+    today: live.filter(l => l.followUpDate === t).sort((a, b) => (a.followUpTime || "99").localeCompare(b.followUpTime || "99") || rank(a) - rank(b)),
     all: leads.slice().reverse() // newest rows first
   };
 }
@@ -665,11 +712,12 @@ function pickFirstTab() { const g = groups(); tab = !g.overdue.length && g.today
 
 function dueLine(l) {
   if (!l.followUpDate) return l.status === DROPPED ? "" : `<span class="font-semibold text-red-700">No follow-up date</span>`;
-  const n = dayDiff(l.followUpDate, today()), d = fmtDate(l.followUpDate);
+  const n = dayDiff(l.followUpDate, today()), [y, m, day] = l.followUpDate.split("-");
+  const d = `${+day} ${MONTHS[m - 1]}${y === today().slice(0, 4) ? "" : " " + y}${l.followUpTime ? ", " + fmtTime(l.followUpTime) : ""}`;
   if (l.status === DROPPED) return `<span>${d}</span>`;
   if (n < 0) return `<span class="font-semibold text-red-700">${d} (${-n} day${n < -1 ? "s" : ""} overdue)</span>`;
-  if (n === 0) return `<span class="font-semibold text-amber-800">Today</span>`;
-  return `<span>${n === 1 ? "Tomorrow" : d}</span>`;
+  if (n === 0) return `<span class="font-semibold text-amber-800">${d} (Today)</span>`;
+  return `<span>${d}${n === 1 ? " (Tomorrow)" : ""}</span>`;
 }
 function card(l) {
   const s = statusOf(l.status) || { bg: "#e2e8eb", fg: "#45545e" };
@@ -685,7 +733,7 @@ function card(l) {
     </div>
     <div class="mt-3 space-y-1.5 text-[15px]">
       ${l.property || l.budget ? row("pin", [l.property && `<span>${esc(l.property)}</span>`, l.budget && `<b>${esc(l.budget)}</b>`].filter(Boolean).join(", ")) : ""}
-      ${due ? row("cal", due) : ""}
+      ${due ? `<div class="flex items-center justify-between gap-2">${row("cal", due)}${canRemind(l) ? `<a class="flex min-h-10 shrink-0 items-center rounded-full border border-line bg-white px-3 text-sm font-semibold whitespace-nowrap active:bg-page" target="_blank" rel="noopener" href="${esc(calendarLink(l))}">🔔 Remind</a>` : ""}</div>` : ""}
       ${l.staff ? row("user", esc(l.staff)) : ""}
     </div>
     ${l.notes ? `<div class="mt-3 rounded-lg bg-page px-3 py-2"><p class="line-clamp-2 text-[15px] break-words whitespace-pre-line">${esc(l.notes)}</p></div>` : ""}
@@ -815,12 +863,16 @@ $("missedForm").onsubmit = async e => {
   e.preventDefault();
   if ($("mSave").disabled) return;
   if (!phoneOk($("mPhone").value)) { fieldErr("mPhone", "Enter a 10-digit phone number"); $("mPhone").focus(); return; }
-  const lead = { name: $("mName").value.trim(), phone: phoneSave($("mPhone").value), property: "", budget: "", status: MISSED, followUpDate: today(), notes: "", staff: store.get("staff") };
+  // 30 minutes from now, to the nearest 5. Late at night it stays on today's date.
+  const soon = istMoment(Math.round((Date.now() + 30 * 60000) / 300000) * 300000);
+  const followUpTime = soon.day === today() ? soon.time : "23:55";
+  const lead = { name: $("mName").value.trim(), phone: phoneSave($("mPhone").value), property: "", budget: "", status: MISSED, followUpDate: today(), followUpTime, notes: "", staff: store.get("staff") };
   busy($("mSave"), true, "Saving…");
   try {
     await addLead(lead);
     toast("Lead Saved");
-    $("mDoneText").textContent = `${lead.name || phoneShow(lead.phone)} saved for follow-up today`;
+    $("mDoneText").textContent = `${lead.name || phoneShow(lead.phone)} saved. Call back today at ${fmtTime(followUpTime)}.`;
+    $("mRemind").href = calendarLink(lead);
     $("mWa").href = waLink(lead.phone, waTexts(lead, waLang())[0][1]);
     document.activeElement?.blur();
     $("missedForm").hidden = true; $("missedDone").hidden = false;
@@ -834,19 +886,26 @@ $("statusGrid").innerHTML = STATUSES.map(s => `<label class="st"><input type="ra
 const QUICK = [["Today", 0], ["Tomorrow", 1], ["+2 Days", 2], ["+3 Days", 3], ["+1 Week", 7]];
 $("quickDates").innerHTML = QUICK.map(([t, n]) => `<button type="button" class="chip grow justify-center" data-plus="${n}">${t}</button>`).join("");
 
+const TIMES = ["10:00", "12:00", "15:00", "17:00", "19:00"];
+$("quickTimes").innerHTML = TIMES.map(t => `<button type="button" class="chip grow justify-center" data-time="${t}">${fmtTime(t)}</button>`).join("") +
+  `<button type="button" class="chip grow justify-center" data-time="+30">+30 min</button><button type="button" id="clearTime" class="chip grow justify-center" data-time="">No time</button>`;
+
 const formStatus = () => document.querySelector("#statusGrid input:checked")?.value || "";
 const setStatus = v => document.querySelectorAll("#statusGrid input").forEach(r => r.checked = r.value === v);
 // "10-12" would be turned into a date by Google Sheets, so it is stored as "10 to 12"
 const cleanBudget = v => v.trim().replace(/^(\d{1,2})\s*[-\/]\s*(\d{1,4})$/, "$1 to $2");
 const readForm = () => ({
   name: $("fName").value.trim(), phone: $("fPhone").value.trim(), property: $("fProperty").value.trim(), budget: cleanBudget($("fBudget").value),
-  status: formStatus(), followUpDate: $("fDate").value, notes: $("fNotes").value.trim(), staff: $("fStaff").value.trim()
+  status: formStatus(), followUpDate: $("fDate").value, followUpTime: normTime($("fTime").value), notes: $("fNotes").value.trim(), staff: $("fStaff").value.trim()
 });
 function drawDate() {
   const v = $("fDate").value, t = today(), dropped = formStatus() === DROPPED;
   document.querySelectorAll("[data-plus]").forEach(b => b.setAttribute("aria-pressed", v === addDays(t, +b.dataset.plus)));
+  const time = normTime($("fTime").value);
+  document.querySelectorAll("[data-time]").forEach(b => { if (b.dataset.time !== "+30") b.setAttribute("aria-pressed", !!time && b.dataset.time === time); });
+  $("clearTime").hidden = !time;
   $("dateOpt").hidden = !dropped;
-  $("fDateHint").textContent = !v ? "" : v < t && !dropped ? `${fmtDate(v)} has passed. Pick the next date.` : fmtDate(v);
+  $("fDateHint").textContent = !v ? "" : v < t && !dropped ? `${fmtDate(v)} has passed. Pick the next date.` : fmtDate(v) + (time ? ", " + fmtTime(time) : "") + (v === t && time && time < istMoment(Date.now()).time && !dropped ? ". This time has already passed." : "");
 }
 function openLead(l) {
   if (l && (l.id === null || l.id === "")) { toast("Still syncing this lead. Try again in a moment."); refresh(); return; }
@@ -859,7 +918,7 @@ function openLead(l) {
   if (l) $("leadBody").insertBefore($("blockNext"), $("blockWho")); else $("leadBody").insertBefore($("blockWho"), $("blockNext"));
   $("fName").value = v.name; $("fPhone").value = l && phoneOk(v.phone) ? phoneShow(v.phone) : v.phone;
   $("fProperty").value = v.property; $("fBudget").value = v.budget; $("fStaff").value = v.staff;
-  $("fDate").value = v.followUpDate; $("fNotes").value = v.notes; setStatus(v.status);
+  $("fDate").value = v.followUpDate; $("fTime").value = v.followUpTime || ""; $("fNotes").value = v.notes; setStatus(v.status);
   $("propList").innerHTML = [...new Set(leads.map(x => x.property).filter(Boolean))].slice(-40).map(p => `<option value="${esc(p)}">`).join("");
   $("fDup").innerHTML = ""; fieldErr("fPhone", ""); fieldErr("fDate", ""); clearAi(); drawDate(); drawMic();
   formStart = JSON.stringify(readForm());
@@ -876,6 +935,15 @@ function openLead(l) {
 $("btnAdd").onclick = () => openLead(null);
 $("fPhone").oninput = () => { fieldErr("fPhone", ""); dupHint($("fPhone"), $("fDup"), editing?.key); };
 $("fDate").onchange = $("fDate").oninput = () => { fieldErr("fDate", ""); drawDate(); };
+$("fTime").onchange = $("fTime").oninput = drawDate;
+$("quickTimes").onclick = e => {
+  const b = e.target.closest("[data-time]"); if (!b) return;
+  if (b.dataset.time === "+30") { // 30 minutes from now also fixes the day
+    const m = istMoment(Date.now() + 30 * 60000);
+    $("fTime").value = m.time; $("fDate").value = m.day; fieldErr("fDate", "");
+  } else $("fTime").value = b.dataset.time;
+  drawDate();
+};
 $("statusGrid").onchange = () => { fieldErr("fDate", ""); drawDate(); };
 $("quickDates").onclick = e => { const b = e.target.closest("[data-plus]"); if (b) { $("fDate").value = addDays(today(), +b.dataset.plus); fieldErr("fDate", ""); drawDate(); } };
 
@@ -896,14 +964,14 @@ $("leadForm").onsubmit = async e => {
   busy($("leadSave"), true, "Saving…");
   try {
     if (old) {
-      await apiPost({ action: "update", lead: { id: old.id, ...f } });
+      await apiPost({ action: "update", lead: { id: old.id, ...toSheet(f) } });
       const cur = leads.find(x => x.key === old.key);
       if (cur) Object.assign(cur, f);
       saveCache(); render(); refresh();
     } else await addLead(f);
     busy($("leadSave"), false);
     if (stack.some(s => s.el === $("sheetLead"))) closeSheet(true);
-    toast(old ? "Updated" : "Lead Saved");
+    if (canRemind(f)) savedToast(f); else toast(old ? "Updated" : "Lead Saved");
   } catch (err) { toast(err.message, true); }
   finally { busy($("leadSave"), false); }
 };
@@ -1085,7 +1153,7 @@ function restoreDraft() {
   const l = d.key ? leads.find(x => x.key === d.key) : null;
   if (d.key && !l) return;
   openLead(l);
-  for (const [id, k] of [["fName", "name"], ["fPhone", "phone"], ["fProperty", "property"], ["fBudget", "budget"], ["fStaff", "staff"], ["fDate", "followUpDate"], ["fNotes", "notes"]]) $(id).value = d.form[k];
+  for (const [id, k] of [["fName", "name"], ["fPhone", "phone"], ["fProperty", "property"], ["fBudget", "budget"], ["fStaff", "staff"], ["fDate", "followUpDate"], ["fTime", "followUpTime"], ["fNotes", "notes"]]) $(id).value = d.form[k] ?? "";
   setStatus(d.form.status); drawDate();
   aiStatus("bad", "Your phone closed the app while you were choosing the file. Your details are back. Upload the recording again.", "If this repeats, close other apps first.");
 }
@@ -1093,7 +1161,7 @@ function restoreDraft() {
 function aiPrompt() {
   const t = today(), day = new Date(toUtc(t)).toLocaleDateString("en-IN", { weekday: "long", timeZone: "UTC" });
   return `You are helping a real estate sales team in Tamil Nadu, India. Listen to this phone call between our staff and a property buyer. They speak Tamil, Tanglish or English.
-Today is ${day}, ${t} (India time).
+Today is ${day}, ${t}, and the time now is ${istMoment(Date.now()).time} (India time).
 
 Return ONLY one valid JSON object with these keys. Every value is a string or null:
 - "name": the BUYER's name in English letters. Not the staff member's name.
@@ -1103,8 +1171,9 @@ Return ONLY one valid JSON object with these keys. Every value is a string or nu
 - "status": exactly one of ${STATUSES.map(s => `"${s.name}"`).join(", ")}.
   Missed - Retry = no real conversation happened. New Inquiry = first enquiry. Warm - Discussion = interested, still discussing. Visit Scheduled = a site visit date was fixed. Hot - Post Visit = already visited and still interested. Dropped = clearly not interested.
 - "followUpDate": YYYY-MM-DD, the next contact date or site visit date agreed in the call. Work out words like "naalaikku", "Sunday" or "next week" from today's date. If no day was said, use null. Do not choose one yourself.
+- "followUpTime": the callback or visit time in 24-hour "HH:mm", only if a clock time is spoken. "Saayangaalam 4 mani" is "16:00", "kaalaila 10 mani" is "10:00". If morning or evening is not said, choose the one between 08:00 and 20:00. If no clock time was said, use null.
 - "notes": a short 2-line summary in Tamil or Tanglish. Line 1: what the buyer needs. Line 2: objections or doubts. Do not add a date or heading.
-- "propertyWords", "budgetWords", "statusWords", "dateWords": the exact words spoken in the call that prove each value above, as said (maximum 12 words each). Use null if the call has no clear words for it.
+- "propertyWords", "budgetWords", "statusWords", "dateWords", "timeWords": the exact words spoken in the call that prove each value above, as said (maximum 12 words each). Use null if the call has no clear words for it.
 - "heard": the 2 to 4 most important sentences of the call as spoken, in Tamil or Tanglish, keeping every number, price and date exactly as said.
 
 Use null for anything not said in the call. Do not guess names, numbers or prices.`;
@@ -1271,6 +1340,12 @@ function fillFromAi(o) {
   const useDay = day >= today() && (ai.dateWords || (!updating && !oldDay));
   if (useDay) put("fDate", day);
   row("Follow-up", day && fmtDate(day), ai.dateWords, day && !useDay && day !== oldDay ? (oldDay ? fmtDate(oldDay) : "blank") : "");
+  const time = normTime(ai.followUpTime), oldTime = normTime(getField("fTime"));
+  if (time) {
+    const use = ai.timeWords || (!updating && !oldTime);
+    if (use) put("fTime", time);
+    row("Time", fmtTime(time), ai.timeWords, !use && time !== oldTime ? (oldTime ? fmtTime(oldTime) : "blank") : "");
+  }
   const st = matchStatus(ai.status), oldSt = formStatus();
   if (st) {
     const use = ai.statusWords || !updating;
@@ -1379,7 +1454,7 @@ function start() {
   if (!pin) { $("lock").hidden = false; return; }
   try {
     const c = JSON.parse(store.get("cache"));
-    leads = c.leads; lastSync = c.at;
+    leads = c.leads.map(l => l.followUpTime === undefined ? { ...l, ...splitTime(l.notes) } : l); lastSync = c.at;
     if (lastSync) { loadedOnce = true; pickFirstTab(); }
   } catch { leads = []; }
   showApp();
